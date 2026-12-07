@@ -7,6 +7,8 @@ let requestSequence = 0, selectionEpoch = 0, lastDimensions = '', selectionScope
 let rawOutput = '', creating = false, closing = false, workspaceRows = [], closeTarget = null, closeAttempted = false;
 let conversation = null, conversationError = '', conversationSignature = '';
 let inputBuffer = '', inputSocket = null, inputTimer = null, lastDisconnect = '';
+let reconnectDevice = null, paneListReady = false;
+const isCore = () => devices.find(d => d.id === $('clients').value)?.backend === 'herdr-core';
 let readerExpanded = false;
 let promptState = null, promptBusy = false, promptPolling = false;
 let contextUsage = {}, contextBusy = false, contextRunning = false, contextAction = null;
@@ -101,7 +103,8 @@ function rpc(operation, params = {}) {
   return new Promise((resolve, reject) => {
     if (ws?.readyState !== WebSocket.OPEN || mode !== 'mobile') return reject(new Error('請先連接 VDI'));
     const requestId = String(++requestSequence);
-    const timer = setTimeout(() => { pending.delete(requestId); reject(new Error(['prompt', 'create', 'close'].includes(operation) ? '未收到確認，請先更新 pane 清單並查看輸出，避免重複操作' : 'VDI 回應逾時')); }, 30000);
+    if (['prompt', 'key', 'create', 'close'].includes(operation) && !paneListReady) return reject(new Error('請等待重新取得 pane 清單，再確認操作目標'));
+    const timer = setTimeout(() => { pending.delete(requestId); reject(new Error(['prompt', 'key', 'create', 'close'].includes(operation) ? '未收到確認，請先更新 pane 清單並查看輸出，避免重複操作' : 'VDI 回應逾時')); }, operation === 'prompt' && isCore() ? 90000 : 30000);
     pending.set(requestId, { resolve, reject, timer });
     send({ type: 'mobile', requestId, operation, params });
   });
@@ -129,13 +132,14 @@ function setMode(next) {
 }
 function updateControls() {
   const connected = ws?.readyState === WebSocket.OPEN;
-  const ready = connected && (mode === 'terminal' || !!paneId);
+  const ready = connected && (mode === 'terminal' || (paneListReady && !!paneId));
   $('readerExpand').disabled = !connected || mode !== 'mobile' || !paneId;
   $('sendPrompt').disabled = !ready || sending || contextRunning;
   document.querySelectorAll('[data-key]').forEach(button => button.disabled = !ready || sending);
   $('mobileMode').disabled = sending; $('terminalMode').disabled = sending || devices.find(d => d.id === $('clients').value)?.terminal === false;
   $('closePane').disabled = !ready || sending || creating || closing || mode !== 'mobile' || !panes.find(p => p.id === paneId)?.terminalId || (devices.find(d => d.id === $('clients').value)?.mobileVersion || 0) < 3;
-  $('modelButton').disabled = !ready || sending || mode !== 'mobile' || !['devin', 'codex', 'claude'].includes(panes.find(p => p.id === paneId)?.agent);
+  $('modelButton').disabled = isCore() || !ready || sending || mode !== 'mobile' || !['devin', 'codex', 'claude'].includes(panes.find(p => p.id === paneId)?.agent);
+  $('textLayout').querySelector('[value="conversation"]').disabled = isCore();
   const agentPane = panes.find(p => p.id === paneId), v4 = (devices.find(d => d.id === $('clients').value)?.mobileVersion || 0) >= 4;
   $('clearContext').disabled = $('migrateContext').disabled = !ready || sending || contextRunning || mode !== 'mobile' || !v4 || !Object.hasOwn(clearCommands, agentPane?.agent || '');
   $('launchAgent').disabled = !ready || sending || creating || mode !== 'mobile' || (devices.find(d => d.id === $('clients').value)?.mobileVersion || 0) < 2;
@@ -162,6 +166,10 @@ async function refresh() {
     if (old) $('upgrade').textContent = '請更新所選裝置的 client，以啟用 agent 正確送出、新視窗和輸出時間排序。';
     updateControls();
     if (autoRestore && !ws && devices.some(c => c.id === $('clients').value && c.online)) { autoRestore = false; connect(); }
+    if (reconnectDevice && !ws && loggedIn && saved('herdr-connected') === 'yes') {
+      const candidate = devices.find(c => c.id === reconnectDevice && c.online && !c.busy);
+      if (candidate) { $('clients').value = candidate.id; reconnectDevice = null; connect(); }
+    }
   } catch (error) { if (error.status === 401 && loggedIn) { loggedIn = false; ws?.close(); $('workspace').hidden = true; $('logout').hidden = true; $('manageDevices').hidden = true; $('login').hidden = false; $('deviceDialog').close(); $('loginError').textContent = error.message; } else if (loggedIn) $('connectionStatus').textContent = error.message; }
 }
 function workspaceLabel(w) { return `${w.label || w.id}${w.branch ? ' · ' + w.branch : ''}`; }
@@ -240,14 +248,20 @@ async function refreshPanes() {
   listBusy = true; const activeSocket = ws;
   try {
     const result = await rpc('panes'); if (ws !== activeSocket) return;
-    panes = result.panes || [];
+    panes = result.panes || []; paneListReady = true;
     workspaceRows = result.workspaces || [...new Map(panes.map(p => [p.workspaceId || '', {id: p.workspaceId || '', label: p.workspace || '目前 Workspace', kind: p.workspaceKind || 'workspace', checkout: p.worktreePath || '', branch: p.branch || ''}])).values()];
     renderWorkspaceFilter();
     if (!panes.some(p => p.id === paneId)) {
       expandReader(false);
       paneId = null; selectionEpoch++;
       conversation = null; conversationError = '沒有可用的 pane'; conversationSignature = ''; renderOutput();
-      if (panes.length) { const previous = saved(paneStorageKey()); selectPane(panes.some(p => p.id === previous) ? previous : sortPanes(panes, $('paneSort').value)[0].id); }
+      if (panes.length) {
+        const previous = saved(paneStorageKey());
+        if (isCore() && previous && !panes.some(p => p.id === previous)) {
+          $('prompt').value = ''; $('paneTitle').textContent = '原 terminal 已變更，請重新選取';
+          $('paneOutput').textContent = '為避免送到不同 terminal，沒有自動改選其他項目。';
+        } else selectPane(panes.some(p => p.id === previous) ? previous : sortPanes(panes, $('paneSort').value)[0].id);
+      }
       else { $('paneOutput').textContent = '這個 session 沒有可用的 pane。請確認 client 使用的是你正在操作的 herdr session。'; $('paneTitle').textContent = '沒有 pane'; }
     }
     renderPanes(); updateControls();
@@ -314,12 +328,13 @@ function renderOutput() {
 }
 function connect() {
   if (ws || !$('clients').value) return;
-  clearInput(); lastDisconnect = '';
+  clearInput(); lastDisconnect = ''; paneListReady = false; reconnectDevice = null;
   const device = devices.find(d => d.id === $('clients').value);
   if (selectionScope !== paneStorageKey()) { selectionScope = paneStorageKey(); paneId = null; panes = []; selectionEpoch++; $('prompt').value = ''; }
   remember('herdr-device', $('clients').value);
   if (device?.terminal === false) setMode('mobile');
   if (!device?.mobile) setMode('terminal');
+  if (isCore() && $('textLayout').value === 'conversation') $('textLayout').value = 'lines';
   const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/terminal?id=${encodeURIComponent($('clients').value)}&mode=${mode}&controller=${controllerId}`);
   ws = socket; setMode(mode); $('empty').hidden = true; $('controls').hidden = false;
   $('connectionStatus').textContent = '正在連接…'; $('connect').disabled = true; $('disconnect').disabled = false; $('clients').disabled = true;
@@ -335,10 +350,14 @@ function connect() {
   socket.onclose = event => {
     if (ws !== socket) return;
     expandReader(false);
+    if (paneId) drafts.set(paneStorageKey() + ':' + paneId, $('prompt').value);
+    paneListReady = false;
+    if ([1006, 1012, 1013].includes(event.code) && saved('herdr-connected') === 'yes') reconnectDevice = device.id;
     clearInput();
     ws = null; selectionEpoch++; contextUsage = {}; renderContextLine(); $('disconnect').disabled = true; $('connect').disabled = false; $('clients').disabled = false; $('statusDot').classList.remove('online');
     for (const waiter of pending.values()) { clearTimeout(waiter.timer); waiter.reject(new Error('連線中斷；若剛傳送 prompt，請先確認輸出再重試')); } pending.clear();
     lastDisconnect = `已中斷${socket.lastNotice || event.reason ? '：' + (socket.lastNotice || event.reason) : '，點此重新連線'}`;
+    if (reconnectDevice) lastDisconnect += '；等待原裝置重新上線（不重送操作）';
     $('connectionStatus').textContent = lastDisconnect; $('devicePanel').open = true; updateControls();
   };
   socket.onerror = () => { $('connectionStatus').textContent = '無法連線，請確認 VDI 在線且沒有其他視窗操作'; };
@@ -360,7 +379,7 @@ $('loginForm').onsubmit = async event => {
   finally { button.disabled = false; }
 };
 $('logout').onclick = async () => { if (approvalEnabled && !confirm('登出並忘記這個瀏覽器？下次登入須重新核准或使用本機配對碼。')) return; remember('herdr-connected', 'no'); ws?.close(); await api('/api/logout', {}); location.reload(); };
-$('connect').onclick = connect; $('disconnect').onclick = () => { remember('herdr-connected', 'no'); ws?.close(); };
+$('connect').onclick = connect; $('disconnect').onclick = () => { reconnectDevice = null; autoRestore = false; remember('herdr-connected', 'no'); ws?.close(); };
 $('mobileMode').onclick = () => switchMode('mobile'); $('terminalMode').onclick = () => switchMode('terminal');
 $('refreshPanes').onclick = refreshPanes;
 $('readerExpand').onclick = () => expandReader(!readerExpanded, readerExpanded);
@@ -452,7 +471,7 @@ $('prompt').addEventListener('keydown', event => {
 $('promptForm').onsubmit = async event => {
   event.preventDefault(); if (ws?.readyState !== WebSocket.OPEN || !$('prompt').value.trim() || sending) return;
   const text = $('prompt').value, target = paneId;
-  if (mode === 'mobile' && text.trim() === '/model' && ['devin', 'codex', 'claude'].includes(panes.find(p => p.id === target)?.agent)) {
+  if (!isCore() && mode === 'mobile' && text.trim() === '/model' && ['devin', 'codex', 'claude'].includes(panes.find(p => p.id === target)?.agent)) {
     await $('modelButton').onclick();
     if (modelSession?.menu?.active && $('prompt').value === text) { $('prompt').value = ''; drafts.delete(paneStorageKey() + ':' + target); }
     return;

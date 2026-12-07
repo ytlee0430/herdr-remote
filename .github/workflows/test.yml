@@ -1,0 +1,28 @@
+name: Tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm ci
+      - name: Install hc for isolated integration tests
+        run: |
+          curl -fsSL https://releases.herdr.dev/core/install.sh -o "$RUNNER_TEMP/install-hc.sh"
+          HC_INSTALL_DIR="$RUNNER_TEMP/hc-bin" HC_VERSION=0.1.23 sh "$RUNNER_TEMP/install-hc.sh"
+      - name: Python and real hc tests
+        run: TEST_HC_BINARY="$RUNNER_TEMP/hc-bin/herdr-core" python3 -m unittest discover -s test -p '*_test.py'
+      - name: Browser and relay tests
+        run: npm test

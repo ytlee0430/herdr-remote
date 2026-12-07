@@ -30,6 +30,14 @@ CLI 原生選單與資料格式升級後可能需要調整 parser。
 
 ## 工程注意事項
 
+- `--backend herdr-core --hc /path/to/hc` 啟用 `CoreBackend`；預設 `herdr` 繼續走原本程式。
+  adapter 放在 `client.py` 以維持單檔下載；使用 hc JSON-RPC 的基本 terminal 操作。
+  core 只宣告 mobile-v3；完整 attach、對話、context 與進階 slash 控制未遷移。
+- Bridge 每次程序啟動產生私密 instance nonce，同程序重連可立即重新註冊；每次註冊仍換 generation、清空舊輸入。
+  不能把 instance 放到瀏覽器清單，不能在連線中斷時自動重送 mutation。
+- core 的 UI pane ID 是 core／address／created_ms／pid 的雜湊，必須先列出再操作，且每次操作前重查身分。
+  不要改成僅憑名稱或 t1 直接操作；名稱和重建後的 address 都可能對應其他程式。
+
 - `server.mjs` 與舊桌面入口是歷史實驗；目前入口是 relay 與 mobile UI。
 - Bridge 功能版本為 `mobile-v4`；更新 Python bridge 不需重啟 agent。
 - 建立 pane 使用指定 workspace 的 tab/root pane，不強制切換原生焦點。
