@@ -23,10 +23,10 @@ if (!existsSync(secretPath)) writeFileSync(secretPath, JSON.stringify({
 }, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
 const secrets = JSON.parse(readFileSync(secretPath));
 const clients = new Map(), sessions = new Map(), attempts = new Map();
-const equal = (a, b) => typeof a === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const json = (res, status, data) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(data)); };
 const online = c => Date.now() - c.seen < 45000;
-const summary = () => [...clients.values()].map(c => ({ id: c.id, label: c.label, online: online(c), busy: !!c.viewer, mobile: c.mobile, mobileVersion: c.mobileVersion, target: c.target, terminal: c.terminal }));
+const summary = () => [...clients.values()].map(c => ({ id: c.id, label: c.label, online: online(c), busy: !!c.viewer, mobile: c.mobile, mobileVersion: c.mobileVersion, target: c.target, terminal: c.terminal, backend: c.backend }));
 function requestCookie(req, name) {
   return new RegExp('(?:^|;\\s*)' + name + '=([^;]+)').exec(req.headers.cookie || '')?.[1];
 }
@@ -175,16 +175,23 @@ const server = http.createServer(async (req, res) => {
         const data = await body(req);
         if (!/^[a-zA-Z0-9_-]{1,48}$/.test(data.id || '')) return json(res, 400, { error: 'Invalid client id' });
         const old = clients.get(data.id);
-        if (old && online(old)) return json(res, 409, { error: 'Client already connected; wait 45 seconds after stopping it' });
+        const instance = typeof data.instance === 'string' && /^[a-f0-9]{48}$/.test(data.instance) ? data.instance : null;
+        // A process can reconnect immediately, but a second process cannot evict it.
+        // Every registration clears queued inputs and issues a fresh generation.
+        if (old && online(old) && !(instance && equal(instance, old.instance))) return json(res, 409, { error: 'Client already connected; wait 45 seconds after stopping it' });
         old?.viewer?.close(1012, 'Client reconnecting');
+        if (old) { old.commands = []; wake(old); }
         if (clients.size >= 32 && !old) return json(res, 429, { error: 'Client limit reached' });
         const c = { id: data.id, label: String(data.label || data.id).slice(0, 80), target: String(data.target || 'session: default').slice(0, 120), terminal: data.terminal !== false, mobile: Array.isArray(data.capabilities) && data.capabilities.includes('mobile-v1'), generation: randomBytes(16).toString('hex'), seen: Date.now(), commands: [], seq: 0, outputSeq: 0, viewer: null, attachId: null };
         c.mobileVersion = data.capabilities?.includes('mobile-v4') ? 4 : data.capabilities?.includes('mobile-v3') ? 3 : data.capabilities?.includes('mobile-v2') ? 2 : c.mobile ? 1 : 0;
+        c.instance = instance;
+        c.backend = data.backend === 'herdr-core' ? 'herdr-core' : 'herdr';
         clients.set(c.id, c); return json(res, 200, { generation: c.generation });
       }
       const c = clients.get(url.searchParams.get('id'));
       if (!c || !equal(req.headers['x-client-generation'], c.generation)) return json(res, 409, { error: 'Register again' });
       c.seen = Date.now();
+      if (url.pathname === '/api/client/heartbeat' && req.method === 'POST') return json(res, 200, { ok: true });
       if (url.pathname === '/api/client/poll' && req.method === 'GET') {
         const ack = Number(url.searchParams.get('ack'));
         if (!Number.isSafeInteger(ack) || ack < 0 || ack > c.seq) return json(res, 400, { error: 'Invalid acknowledgement' });
@@ -193,7 +200,10 @@ const server = http.createServer(async (req, res) => {
           const done = () => { clearTimeout(timer); if (c.waiter === done) c.waiter = null; res.off('close', done); resolve(); };
           const timer = setTimeout(done, 15000); c.waiter = done; res.on('close', done);
         });
-        if (!res.destroyed) json(res, 200, { commands: c.commands });
+        if (!res.destroyed) {
+          if (clients.get(c.id) !== c) json(res, 409, { error: 'Register again' });
+          else json(res, 200, { commands: c.commands });
+        }
         return;
       }
       if (url.pathname === '/api/client/output' && req.method === 'POST') {

@@ -10,6 +10,7 @@ from pathlib import Path
 import queue
 import re
 import select
+import secrets
 import shlex
 import shutil
 import signal
@@ -378,9 +379,174 @@ def context_from_transcript(binding):
             'source': 'transcript', 'basis': 'window'}
 
 
+class CoreBackend:
+    """Local hc JSON-RPC adapter. No mutations are replayed after a lost reply.
+
+    Kept in client.py so the existing single-file outbound installer still works.
+    Browser IDs bind the core, terminal creation and process, never a mutable name.
+    """
+    def __init__(self, args):
+        self.args = args
+        self.process = None
+        self.buffer = b''
+        self.sequence = 0
+        self.core_id = None
+        self.targets = {}
+        self.lock = threading.RLock()
+
+    def close(self):
+        with self.lock:
+            process, self.process = self.process, None
+            self.buffer = b''
+            if process is not None:
+                # Only close our API client. Never stop core or its terminals.
+                process.stdin.close()
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                process.stdout.close()
+
+    def exchange(self, method, params, timeout):
+        self.sequence += 1
+        request_id = self.sequence
+        data = json.dumps({'jsonrpc': '2.0', 'id': request_id,
+                           'method': method, 'params': params}, ensure_ascii=False).encode() + b'\n'
+        while data:
+            data = data[self.process.stdin.write(data):]
+        self.process.stdin.flush()
+        deadline = time.monotonic() + timeout
+        while True:
+            if b'\n' not in self.buffer:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([self.process.stdout], [], [], remaining)[0]:
+                    raise TimeoutError('hc API timeout')
+                chunk = os.read(self.process.stdout.fileno(), 65536)
+                if not chunk:
+                    raise OSError('hc API disconnected')
+                self.buffer += chunk
+                if len(self.buffer) > 16 * 1024 * 1024:
+                    raise ValueError('hc API response too large')
+                continue
+            line, self.buffer = self.buffer.split(b'\n', 1)
+            reply = json.loads(line)
+            if reply.get('id') != request_id:
+                raise ValueError('hc API response ID mismatch')
+            if 'error' in reply:
+                error = reply['error']
+                raise ValueError('hc: ' + str(error.get('message', 'API error'))[:500])
+            if 'result' not in reply:
+                raise ValueError('hc API missing result')
+            return reply['result']
+
+    def call(self, method, _expected_core=None, **params):
+        with self.lock:
+            try:
+                if self.process is None or self.process.poll() is not None:
+                    self.close()
+                    env = os.environ.copy()
+                    env.pop('HC_TERMINAL_ID', None)
+                    session = self.args.session or env.get('HC_SESSION') or 'default'
+                    self.process = subprocess.Popen(
+                        [self.args.hc, 'connect', '--session', session], stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, env=env)
+                    hello = self.exchange('hello', {'generation': 1}, 10)
+                    if hello.get('generation') != 1 or not hello.get('core', {}).get('id'):
+                        raise ValueError('Unsupported hc protocol or missing core identity')
+                    self.core_id = hello['core']['id']
+                if _expected_core is not None and self.core_id != _expected_core:
+                    raise ValueError('Core identity changed; refresh the terminal list')
+                return self.exchange(method, params, 75 if method == 'terminal.send' else 15)
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                self.close()
+                raise ValueError('herdr-core 操作失敗；若已送出操作，結果可能不明，請先更新清單與輸出，勿直接重試。 ' + str(error)[:500]) from error
+
+    def identity(self, terminal):
+        address = terminal.get('address', '')
+        if not re.fullmatch(r't[0-9a-z]+', address):
+            raise ValueError('目前 hc backend 僅支援此 bridge 主機的 terminal')
+        if terminal.get('created_ms') is None or terminal.get('pid') is None:
+            raise ValueError('Terminal 缺少建立時間或程序身分，請重新整理')
+        raw = json.dumps([self.core_id, address, terminal['created_ms'], terminal['pid']])
+        return 'hc_' + hashlib.sha256(raw.encode()).hexdigest()
+
+    def remember(self, terminal):
+        identity = self.identity(terminal)
+        self.targets[identity] = terminal['address']
+        return identity
+
+    def target(self, identity):
+        address = self.targets.get(identity)
+        if not address:
+            raise ValueError('Terminal 尚未列出或已改變，請更新清單後重新選取')
+        terminal = self.call('terminal.get', terminal=address)
+        if terminal.get('state') != 'live' or self.identity(terminal) != identity:
+            raise ValueError('Terminal 身分已改變或已結束，已停止操作；請更新清單')
+        return terminal
+
+    def operate(self, operation, params):
+        if operation == 'panes':
+            result = self.call('terminal.list')
+            self.targets = {}
+            panes = []
+            for terminal in result.get('terminals', []):
+                if terminal.get('state') != 'live' or not re.fullmatch(r't[0-9a-z]+', terminal.get('address', '')):
+                    continue
+                # A pending/recovering terminal has no process to safely control yet.
+                if terminal.get('pid') is None:
+                    continue
+                identity = self.remember(terminal)
+                status = terminal.get('status') or {}
+                panes.append({'id': identity, 'terminalId': identity,
+                              'title': (terminal.get('labels') or {}).get('herdr-remote-title') or terminal.get('name') or terminal.get('title') or terminal['address'],
+                              'agent': status.get('app') or '', 'status': status.get('state') or 'unknown',
+                              'cwd': (terminal.get('foreground') or {}).get('cwd') or terminal.get('cwd', ''),
+                              'workspace': 'herdr-core', 'workspaceId': 'hc-local', 'workspaceKind': 'workspace',
+                              'worktreePath': '', 'branch': '', 'lastOutputAt': 0,
+                              'completionSeq': terminal.get('turn', 0), 'address': terminal['address']})
+            return {'panes': panes, 'workspaces': [{'id': 'hc-local', 'label': 'herdr-core', 'kind': 'workspace'}]}
+        if operation == 'context':
+            raise ValueError('hc backend 本階段未提供 context 用量與 migration')
+        terminal = self.target(params.get('paneId'))
+        address = terminal['address']
+        if operation == 'read':
+            if params.get('view') == 'conversation':
+                raise ValueError('hc backend 請使用保留分行；結構化對話尚未遷移')
+            result = self.call('terminal.read', terminal=address, lines=0 if params.get('view') == 'menu' else 300)
+            return {'paneId': params['paneId'], 'text': result.get('text', '')[-24000:],
+                    'view': params.get('view'), 'complete': result.get('complete', True)}
+        if operation == 'prompt':
+            if params['text'].strip() in SLASH_COMMANDS:
+                raise ValueError('hc backend 暫不提供 Model／Clear／Migration，請在原生 agent 操作')
+            self.call('terminal.send', _expected_core=self.core_id, terminal=address, text=params['text'], wait=False)
+            return {'paneId': params['paneId'], 'submitted': True}
+        if operation == 'key':
+            if params['key'] not in ('enter', 'esc', 'tab', 'ctrl+c', 'up', 'down', 'left', 'right'):
+                raise ValueError('Unsupported key')
+            self.call('terminal.keys', _expected_core=self.core_id, terminal=address, keys=[params['key']])
+            return {'paneId': params['paneId'], 'submitted': True}
+        if operation == 'create':
+            if params.get('workspaceId') not in (None, 'hc-local'):
+                raise ValueError('來源 workspace 已改變')
+            created = self.call('terminal.run', _expected_core=self.core_id, cwd=(terminal.get('foreground') or {}).get('cwd') or terminal['cwd'],
+                                labels={'herdr-remote-title': params['label']}, no_parent=True, wait=False)
+            return {'paneId': self.remember(created), 'created': True}
+        if operation == 'close':
+            if params.get('confirmed') is not True or params.get('terminalId') != params['paneId']:
+                raise ValueError('請重新確認要關閉的 terminal')
+            self.call('terminal.kill', _expected_core=self.core_id, terminal=address)
+            self.targets.pop(params['paneId'], None)
+            return {'paneId': params['paneId'], 'closed': True}
+        raise ValueError('Unsupported operation')
+
+
 class Bridge:
     def __init__(self, args, token):
         self.args, self.token = args, token
+        self.backend = CoreBackend(args) if getattr(args, 'backend', 'herdr') == 'herdr-core' else None
         self.generation = None
         self.commands = queue.Queue(maxsize=256)
         self.stop = threading.Event()
@@ -498,6 +664,8 @@ class Bridge:
             pass
 
     def monitor_activity(self):
+        if self.backend:
+            return
         with ThreadPoolExecutor(max_workers=4) as pool:
             while not self.stop.is_set():
                 # Rotating bounded batches keep large sessions responsive.
@@ -576,6 +744,14 @@ class Bridge:
         return detail
 
     def mobile(self, command):
+        if self.backend:
+            try:
+                result = self.backend.operate(command['operation'], command.get('params', {}))
+            except (ValueError, KeyError, OSError) as error:
+                self.output('mobile', requestId=command['requestId'], operation=command['operation'], error=str(error))
+            else:
+                self.output('mobile', requestId=command['requestId'], operation=command['operation'], result=result)
+            return
         operation, params = command['operation'], command.get('params', {})
         result = {}
         failure = None
@@ -743,12 +919,18 @@ class Bridge:
         try:
             while not self.stop.is_set():
                 result = self.request('poll', query={'id': self.args.id, 'ack': self.ack})
+                if self.stop.is_set():
+                    return
                 for command in result['commands']:
                     done = threading.Event()
                     self.commands.put((command, done))
+                    heartbeat = time.monotonic()
                     while not done.wait(.2):
                         if self.stop.is_set():
                             return
+                        if time.monotonic() - heartbeat >= 10:
+                            self.request('heartbeat', data={}, query={'id': self.args.id})
+                            heartbeat = time.monotonic()
         except Exception as error:
             if not self.stop.is_set():
                 self.commands.put(({'type': 'connection_error', 'error': error}, None))
@@ -786,6 +968,9 @@ class Bridge:
         import pty
         self.detach()
         self.attach_id = command['attachId']
+        if self.backend:
+            self.output('exit', message='hc backend 本階段請使用 Pane 閱讀與操作模式')
+            return
         if self.args.machine or self.args.remote:
             self.output('exit', message='遠端 machine 請使用 Pane 閱讀模式，避免誤連 Local session')
             return
@@ -832,8 +1017,12 @@ class Bridge:
 
     def run(self):
         target = ('machine: ' + self.args.machine) if self.args.machine else ('SSH: ' + self.args.remote + ' / ' + (self.args.session or 'default')) if self.args.remote else ('session: ' + (self.args.session or os.environ.get('HERDR_SESSION') or 'default'))
-        self.generation = self.request('register', {'id': self.args.id, 'label': self.args.label, 'target': target,
-                                                   'capabilities': ['mobile-v1', 'mobile-v2', 'mobile-v3', 'mobile-v4'], 'terminal': not bool(self.args.machine or self.args.remote)})['generation']
+        capabilities = ['mobile-v1', 'mobile-v2', 'mobile-v3'] + ([] if self.backend else ['mobile-v4'])
+        self.generation = self.request('register', {'id': self.args.id, 'label': self.args.label,
+                                                   'target': ('herdr-core / ' + (self.args.session or os.environ.get('HC_SESSION') or 'default')) if self.backend else target,
+                                                   'instance': getattr(self.args, 'instance', None),
+                                                   'backend': 'herdr-core' if self.backend else 'herdr',
+                                                   'capabilities': capabilities, 'terminal': not bool(self.backend or self.args.machine or self.args.remote)})['generation']
         print('Connected. Waiting for a browser to attach.', flush=True)
         worker = threading.Thread(target=self.poll, daemon=True)
         worker.start()
@@ -851,6 +1040,9 @@ class Bridge:
                             raise command['error']
                         if command['seq'] <= self.ack:
                             continue
+                        # At-most-once dispatch, including when the result cannot reach
+                        # the relay. Reconnect starts a new generation, never replay.
+                        self.ack = command['seq']
                         if kind == 'attach':
                             self.attach(command)
                         elif kind == 'mobile_attach':
@@ -889,6 +1081,11 @@ class Bridge:
         finally:
             self.stop.set()
             self.detach()
+            if self.backend:
+                self.backend.close()
+            # A long poll may still be in flight. It belongs to this stopped
+            # Bridge and generation; it can never dispatch into its successor.
+            worker.join(timeout=1)
 
 
 def main():
@@ -900,9 +1097,14 @@ def main():
     parser.add_argument('--machine', help='Existing saved herdr machine name/id (mobile pane mode only)')
     parser.add_argument('--remote', help='Existing SSH target used by herdr --remote (Linux/macOS remote; mobile mode only)')
     parser.add_argument('--herdr', default='herdr', help='Path to the herdr executable')
+    parser.add_argument('--backend', choices=['herdr', 'herdr-core'], default='herdr', help='Terminal backend (default: existing Herdr TUI)')
+    parser.add_argument('--hc', default='hc', help='Path to herdr-core hc (with --backend herdr-core)')
     parser.add_argument('--token-file', help='Private file containing only the client token')
     parser.add_argument('--transcript-map', help='Conversation sources: JSON map of pane IDs to agent/path/sessionId')
     args = parser.parse_args()
+    args.instance = secrets.token_hex(24)
+    if args.backend == 'herdr-core' and (args.machine or args.remote):
+        parser.error('herdr-core backend: run the outbound bridge on the agent host; --machine/--remote are TUI-only for now')
     if args.session and args.machine:
         parser.error('Use either --session or --machine, not both')
     if args.machine and args.remote:
@@ -911,8 +1113,9 @@ def main():
         parser.error('--remote must be an SSH host alias, user@host, or ssh:// URI')
     if os.name != 'posix':
         parser.error('This client requires Linux, macOS, or WSL with herdr running in the same environment.')
-    if not shutil.which(args.herdr):
-        parser.error('herdr not found. Run as the same OS user and in the same environment as your existing herdr session.')
+    executable = args.hc if args.backend == 'herdr-core' else args.herdr
+    if not shutil.which(executable):
+        parser.error(executable + ' not found. Run as the same OS user and in the same environment as your agents.')
     parsed = urllib.parse.urlparse(args.server)
     if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password or parsed.path not in ('', '/'):
         parser.error('--server must be an HTTP(S) origin without credentials or path')

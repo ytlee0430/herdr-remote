@@ -43,6 +43,46 @@ Relay 不需要 SSH 進入 agent 主機。此專案可供個人或可信任團�
 已使用 herdr 0.9.5 驗證。原生 Windows client 尚未支援；可使用 WSL。
 Python bridge 只使用標準函式庫，不需要 pip 套件。
 
+## herdr-core backend（基本操作）
+
+預設仍是原本 Herdr TUI backend；既有啟動指令不需改動。使用 herdr-core 時，
+在 **agent 實際運行的 VDI／主機** 安裝 hc，啟動需要操作的 terminal，再執行：
+
+```sh
+python3 client.py --backend herdr-core --hc /path/to/hc \
+  --server https://relay.example.com --id vdi-core --label 'VDI Core' \
+  --token-file /private/path/client.token
+```
+
+`--session NAME` 選擇 core session；省略時使用 `HC_SESSION` 或 `default`。
+TUI 與 core 可以各用一個 bridge 同時連線，但必須使用不同的 `--id`。
+請同步更新 relay、手機網頁及 `client.py`。單檔下載的 `client.py` 仍可直接使用。
+
+此模式保留 **VDI 主動連出 HTTP(S) relay** 的方式，不需手機 SSH 進入 VDI，
+也不對外開放 hc API。Bridge 僅在本機透過 `hc connect` 的 JSON-RPC 操作 core。
+
+第一階段支援：
+
+- 列出本機 live terminals、讀取最近文字、傳送 prompt 及控制按鍵。
+- 沿用來源 terminal 工作目錄建立 shell、從現有「啟動 Agent」選單送啟動命令。
+- 確認後關閉指定 terminal；名稱透過 label 保存。
+- 手機切換為「保留分行」，支援智慧重排與原始行寬。
+- core API 斷線後，下一次操作可重建連線；失敗的操作不自動重送。
+- bridge 同一程序連回 relay 時立即換發連線世代，丟棄舊排隊輸入。
+  手機遇到暫時斷線會重新連回原裝置並刷新清單；保留草稿但不自動送出。
+
+瀏覽器 ID 綁定 core ID、terminal address、建立時間與程序 ID。重連後同一個 terminal
+可重新選回；core 被替換或 terminal 恢復成另一個程序時，舊目標會被拒絕，需重新選取。
+傳送、建立或關閉後若沒有收到確認，仍可能已執行；請先查看清單與輸出，不要直接重試。
+這是避免自動重送的設計，不是跨程序故障的 exactly-once 保證。
+
+目前 core 模式不提供完整 xterm attach、結構化對話、context 用量、Model／Clear／Migration，
+也不提供 TUI 的 workspace／worktree 對應；相關控制會停用。`--remote`／`--machine`
+仍只適用 TUI backend。要操作另一台主機，請在那台主機執行另一個 outbound bridge。
+core 沒有 terminal 時先在該主機執行 `hc run --bg`；網頁建立操作需選擇既有來源 terminal。
+被 agent 標記 blocked 時，core 可能拒絕普通 prompt；可查看即時畫面並使用按鍵回覆。
+本版不會把舊 TUI 的 pane 搬進 core，也不會在斷線時停止 agent。
+
 ## 快速開始：同一台主機
 
 取得專案後，在專案根目錄執行：
@@ -319,11 +359,14 @@ npm ci
 npm test
 TEST_HERDR_BINARY=/absolute/path/to/herdr npm test
 python3 -m unittest discover -s test -p '*_test.py'
+TEST_HC_BINARY=/absolute/path/to/hc python3 -m unittest discover -s test -p core_backend_test.py
 ```
 
 不設定 `TEST_HERDR_BINARY` 時，真實 herdr 整合測試會略過。
 測試使用合成對話、暫存憑證與獨立設定；包括目標 pane 傳送、Model UI、
 workspace/worktree 建立來源、關閉確認、唯讀 transcript 與終端轉送。
+hc 測試包括真實子程序的協定模擬、HTTP 回覆遺失後的 outbound 重連與不重送，
+另有需要 Chrome 的手機重連／草稿保留測試。設定 `TEST_HC_BINARY` 才會執行隔離的真實 hc 測試。
 
 | 檔案 | 用途 |
 |---|---|
