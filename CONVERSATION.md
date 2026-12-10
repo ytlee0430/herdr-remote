@@ -120,3 +120,21 @@ python3 -m unittest discover -s test -p '*_test.py'
 Linux bridge 優先使用上述 live lock 自動對應，無法唯一確認時停止顯示舊映射。
 其他平台使用人工映射時，切換後須更新映射檔（即時重讀）。
 對話隨資料庫提交更新，不保證逐字串流。既有 session 不必開啟 `--export` 或重啟。
+
+## herdr-core 對話與 Context
+
+Core bridge 的 mobile-v5 支援對話、每 30 秒用量，以及 Clear／Migration。
+hc 0.1.23 不提供 agent session ID，因此使用 `--transcript-map` 以網頁 pane ID
+（`hc_` 開頭的完整身分）映射確切紀錄；不依 cwd、標題或最新檔案猜測。
+設定格式與上方相同，映射每次重新讀取；可選 `foregroundPid` 限制目前前景程序。
+缺少映射時對話顯示設定說明，用量只解析目前畫面，否則顯示未知。
+透過網頁清空後，本次 bridge 會拒讀原 session，直到映射換成新 session。
+手動在 agent 端清空或重啟 bridge 後，須自行確認映射仍對應目前 session。
+
+Core Migration 會使用獨立 `.herdr/handover-<隨機識別碼>.md`，避免多個 agent 互相覆寫。
+只在已知 agent 待命、原生輸入為空時啟動；檢查交接檔為非空一般檔案（最多 1 MiB）、
+路徑不經符號連結、程序及工作目錄未變，才送 `/clear`（Codex 為 `/new`）。
+等待新的空白輸入區，再請 agent 讀回交接檔；這不代表 agent 已完成後續任務。
+任一步不明、斷線或逾時即停止，不自動重送；保留交接檔供人工復原。
+
+Core 未回傳 foreground 時，bridge 以本機 `ps` 的前景程序群組及 macOS `lsof`（Linux `/proc`）確認工作目錄；無法確認則拒絕 Migration。

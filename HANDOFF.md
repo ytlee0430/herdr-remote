@@ -32,7 +32,7 @@ CLI 原生選單與資料格式升級後可能需要調整 parser。
 
 - `--backend herdr-core --hc /path/to/hc` 啟用 `CoreBackend`；預設 `herdr` 繼續走原本程式。
   adapter 放在 `client.py` 以維持單檔下載；使用 hc JSON-RPC 的基本 terminal 操作。
-  core 只宣告 mobile-v3；完整 attach、對話、context 與進階 slash 控制未遷移。
+  core 宣告 mobile-v5；支援映射式對話、context 與 Clear／Migration，完整 attach 與 Model 未遷移。
 - Bridge 每次程序啟動產生私密 instance nonce，同程序重連可立即重新註冊；每次註冊仍換 generation、清空舊輸入。
   不能把 instance 放到瀏覽器清單，不能在連線中斷時自動重送 mutation。
 - core 的 UI pane ID 是 core／address／created_ms／pid 的雜湊，必須先列出再操作，且每次操作前重查身分。
@@ -83,3 +83,8 @@ git diff --check
 忽略規則只保護未追蹤檔案，不會清除歷史。
 分享前檢查分支內容及作者資訊，避免連同私人歷史或本機備份推送。
 專案尚未指定 LICENSE，對外授權方式須由維護者決定。
+
+## Core context 控制
+
+Core 使用 mobile-v5：對話採明確映射，用量每 30 秒更新；Migration 由 bridge 驗證
+交接檔、程序與待命輸入後分階段清除及讀回。Core 不回報 session ID，不宣稱自動跟隨。

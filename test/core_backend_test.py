@@ -99,7 +99,7 @@ class CoreBackendTests(unittest.TestCase):
     def test_unsupported_features_fail_explicitly(self):
         pane = self.pane()
         for operation, params in [('read', {'view': 'conversation'}), ('prompt', {'text': '/clear'}),
-                                  ('context', {}), ('key', {'key': 'arbitrary'}),
+                                  ('key', {'key': 'arbitrary'}),
                                   ('create', {'workspaceId': 'old-tui-workspace', 'label': 'wrong'})]:
             with self.assertRaises(ValueError):
                 self.backend.operate(operation, {'paneId': pane['id'], **params})

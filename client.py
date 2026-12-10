@@ -392,6 +392,10 @@ class CoreBackend:
         self.sequence = 0
         self.core_id = None
         self.targets = {}
+        if not hasattr(args, '_core_cleared_sessions'):
+            args._core_cleared_sessions = set()
+        self.cleared_sessions = args._core_cleared_sessions
+        self.migrations = {}
         self.lock = threading.RLock()
 
     def close(self):
@@ -487,6 +491,173 @@ class CoreBackend:
             raise ValueError('Terminal 身分已改變或已結束，已停止操作；請更新清單')
         return terminal
 
+    @staticmethod
+    def agent(terminal):
+        app = (terminal.get('status') or {}).get('app')
+        return {'claude-code': 'claude', 'codex-cli': 'codex', 'devin-cli': 'devin'}.get(app, app)
+
+    def foreground(self, terminal):
+        reported = terminal.get('foreground')
+        if reported and reported.get('pid') and reported.get('cwd'):
+            return reported
+        # Older hc releases omit foreground. Resolve the terminal's actual
+        # foreground group, never another process merely sharing its cwd.
+        pid = terminal.get('pid')
+        try:
+            result = subprocess.run(['ps', '-o', 'tpgid=', '-p', str(pid)], capture_output=True, text=True, timeout=2, check=True)
+            group = int(result.stdout.strip())
+            if group <= 0:
+                raise ValueError('前景程序群組未知')
+            if sys.platform == 'darwin':
+                result = subprocess.run(['/usr/sbin/lsof', '-a', '-p', str(group), '-d', 'cwd', '-Fn'], capture_output=True, text=True, timeout=2, check=True)
+                paths = [line[1:] for line in result.stdout.splitlines() if line.startswith('n/')]
+                if len(paths) != 1:
+                    raise ValueError('前景工作目錄未知')
+                cwd = paths[0]
+            else:
+                cwd = os.readlink('/proc/' + str(group) + '/cwd')
+            return {'pid': group, 'cwd': cwd}
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise ValueError('無法確認 Core 前景程序及工作目錄') from error
+
+    def binding(self, identity, terminal):
+        path = getattr(self.args, 'transcript_map', None)
+        if not path:
+            raise ValueError('Core 未提供 session ID；請用 --transcript-map 設定此 hc_ pane 的確切對話紀錄')
+        with open(path, encoding='utf-8') as source:
+            mapping = json.load(source)
+        binding = mapping.get(identity) if isinstance(mapping, dict) else None
+        agent = self.agent(terminal)
+        if not isinstance(binding, dict) or binding.get('agent') not in ('claude', 'codex', 'devin'):
+            raise ValueError('尚未設定此 Core pane 的對話映射')
+        if agent and binding['agent'] != agent:
+            raise ValueError('映射與目前 agent 不符')
+        if binding.get('foregroundPid') is not None and binding['foregroundPid'] != self.foreground(terminal).get('pid'):
+            raise ValueError('映射的前景程序已改變')
+        if (identity, binding.get('agent'), binding.get('sessionId')) in self.cleared_sessions:
+            raise ValueError('此 session 已清空；請更新映射，不會顯示舊對話或用量')
+        return {**binding, 'bindingSource': 'manual'}
+
+    def invalidate_binding(self, identity, terminal):
+        try:
+            binding = self.binding(identity, terminal)
+            self.cleared_sessions.add((identity, binding['agent'], binding['sessionId']))
+        except (ValueError, OSError):
+            pass
+
+    def context_usage(self):
+        usage = {}
+        for identity in list(self.targets)[:24]:
+            try:
+                terminal = self.target(identity)
+                agent = self.agent(terminal)
+                if agent not in ('claude', 'codex', 'devin'):
+                    continue
+                found = None
+                try:
+                    found = context_from_transcript(self.binding(identity, terminal))
+                except (ValueError, OSError, KeyError):
+                    pass
+                if not found:
+                    screen = self.call('terminal.read', terminal=terminal['address'], lines=0)
+                    found = context_from_screen(screen.get('text', ''), agent)
+                usage[identity] = {**(found or {'used': None, 'window': None, 'percent': None,
+                                              'source': 'unknown', 'basis': 'window'}), 'agent': agent}
+            except (ValueError, OSError):
+                continue
+        return {'usage': usage, 'at': int(time.time() * 1000)}
+
+    def ready(self, terminal):
+        status = terminal.get('status') or {}
+        agent = self.agent(terminal)
+        if agent not in ('claude', 'codex', 'devin') or status.get('state') not in ('idle', 'done'):
+            raise ValueError('Agent 尚未待命，停止 context 操作')
+        screen = self.call('terminal.read', terminal=terminal['address'], lines=0).get('text', '')
+        if not model_prompt_ready(screen, agent):
+            raise ValueError('無法確認原生輸入區為空；請先清空草稿或關閉選單')
+        return agent
+
+    def handover_digest(self, migration):
+        # Walk the generated path without following symlinks; never accept a browser path.
+        directory = os.open(migration['cwd'], os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            child = os.open('.herdr', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            try:
+                fd = os.open(migration['name'], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=child)
+                with os.fdopen(fd, 'rb') as source:
+                    info = os.fstat(source.fileno())
+                    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 1024 * 1024:
+                        raise ValueError('交接檔必須是非空一般檔案，且不超過 1 MiB')
+                    data = source.read(1024 * 1024 + 1)
+                    if not data.strip() or len(data) > 1024 * 1024:
+                        raise ValueError('交接檔內容無效')
+                    return hashlib.sha256(data).hexdigest()
+            finally:
+                os.close(child)
+        finally:
+            os.close(directory)
+
+    def context_control(self, params, terminal):
+        identity, action = params['paneId'], params.get('action')
+        if action not in ('prepare', 'clear', 'ready', 'resume'):
+            raise ValueError('不支援的 context 操作')
+        if action != 'ready' and params.get('confirmed') is not True:
+            raise ValueError('請確認 context 操作')
+        foreground = self.foreground(terminal)
+        current = (foreground['pid'], foreground['cwd'])
+        if action == 'prepare':
+            agent = self.ready(terminal)
+            if not current[0] or not current[1] or not os.path.isabs(current[1]):
+                raise ValueError('無法確認 agent 程序及工作目錄')
+            ticket = secrets.token_hex(16)
+            name = 'handover-' + ticket + '.md'
+            migration = {'ticket': ticket, 'name': name, 'cwd': current[1], 'process': current,
+                         'agent': agent, 'phase': 'preparing', 'expires': time.monotonic() + 900}
+            self.migrations[identity] = migration
+            prompt = ('Write a concise handover to .herdr/' + name + ' in your current working directory. '
+                      'Create .herdr if needed. Include goals, decisions, changes, tests, constraints, '
+                      'pending work and exact next steps. Do not include secrets. Do no other work. '
+                      'Finish writing the file before replying that the handover is ready.')
+            self.call('terminal.send', _expected_core=self.core_id, terminal=terminal['address'], text=prompt, wait=False)
+            migration['phase'] = 'written-pending'
+            return {'ticket': ticket, 'path': '.herdr/' + name}
+        migration = None
+        if params.get('ticket') is not None:
+            migration = self.migrations.get(identity)
+            if (not migration or migration['ticket'] != params['ticket'] or migration['expires'] < time.monotonic()
+                    or migration['process'] != current or migration['agent'] != self.agent(terminal)):
+                raise ValueError('Migration 已過期或程序／工作目錄已變更，已停止')
+        if action == 'ready':
+            if not migration or migration['phase'] != 'cleared':
+                raise ValueError('尚未確認清空完成')
+            try:
+                self.ready(terminal)
+            except ValueError:
+                return {'ready': False}
+            return {'ready': True}
+        agent = self.ready(terminal)
+        if action == 'clear':
+            if migration:
+                if migration['phase'] != 'written-pending':
+                    raise ValueError('不可重複清空')
+                migration['digest'] = self.handover_digest(migration)
+                migration['phase'] = 'clearing'
+            self.invalidate_binding(identity, terminal)
+            command = '/new' if agent == 'codex' else '/clear'
+            self.call('terminal.send', _expected_core=self.core_id, terminal=terminal['address'], text=command, wait=False)
+            if migration:
+                migration['phase'] = 'cleared'
+            return {'submitted': True}
+        if not migration or migration['phase'] != 'cleared':
+            raise ValueError('尚未確認清空完成，不能讀回')
+        if self.handover_digest(migration) != migration['digest']:
+            raise ValueError('交接檔已變更，停止自動讀回')
+        migration['phase'] = 'resuming'
+        self.call('terminal.send', _expected_core=self.core_id, terminal=terminal['address'],
+                  text='Read .herdr/' + migration['name'] + ' in your current working directory. Summarize the handover, then continue its next steps.', wait=False)
+        migration['phase'] = 'resumed'
+        return {'submitted': True, 'path': '.herdr/' + migration['name']}
+
     def operate(self, operation, params):
         if operation == 'panes':
             result = self.call('terminal.list')
@@ -502,25 +673,36 @@ class CoreBackend:
                 status = terminal.get('status') or {}
                 panes.append({'id': identity, 'terminalId': identity,
                               'title': (terminal.get('labels') or {}).get('herdr-remote-title') or terminal.get('name') or terminal.get('title') or terminal['address'],
-                              'agent': status.get('app') or '', 'status': status.get('state') or 'unknown',
+                              'agent': self.agent(terminal) or '', 'status': status.get('state') or 'unknown',
                               'cwd': (terminal.get('foreground') or {}).get('cwd') or terminal.get('cwd', ''),
                               'workspace': 'herdr-core', 'workspaceId': 'hc-local', 'workspaceKind': 'workspace',
                               'worktreePath': '', 'branch': '', 'lastOutputAt': 0,
                               'completionSeq': terminal.get('turn', 0), 'address': terminal['address']})
             return {'panes': panes, 'workspaces': [{'id': 'hc-local', 'label': 'herdr-core', 'kind': 'workspace'}]}
         if operation == 'context':
-            raise ValueError('hc backend 本階段未提供 context 用量與 migration')
+            return self.context_usage()
         terminal = self.target(params.get('paneId'))
         address = terminal['address']
+        if operation == 'contextControl':
+            return self.context_control(params, terminal)
         if operation == 'read':
             if params.get('view') == 'conversation':
-                raise ValueError('hc backend 請使用保留分行；結構化對話尚未遷移')
+                binding = self.binding(params['paneId'], terminal)
+                conversation = read_conversation(binding)
+                conversation['bindingSource'] = 'manual'
+                return {'paneId': params['paneId'], 'conversation': conversation}
             result = self.call('terminal.read', terminal=address, lines=0 if params.get('view') == 'menu' else 300)
             return {'paneId': params['paneId'], 'text': result.get('text', '')[-24000:],
                     'view': params.get('view'), 'complete': result.get('complete', True)}
         if operation == 'prompt':
-            if params['text'].strip() in SLASH_COMMANDS:
-                raise ValueError('hc backend 暫不提供 Model／Clear／Migration，請在原生 agent 操作')
+            command = params['text'].strip()
+            if command == '/model':
+                raise ValueError('Core 暫不提供 Model 選單')
+            if command in ('/clear', '/new'):
+                agent = self.ready(terminal)
+                if command != ('/new' if agent == 'codex' else '/clear'):
+                    raise ValueError('清除命令與目前 agent 不符')
+                self.invalidate_binding(params['paneId'], terminal)
             self.call('terminal.send', _expected_core=self.core_id, terminal=address, text=params['text'], wait=False)
             return {'paneId': params['paneId'], 'submitted': True}
         if operation == 'key':
@@ -1017,7 +1199,7 @@ class Bridge:
 
     def run(self):
         target = ('machine: ' + self.args.machine) if self.args.machine else ('SSH: ' + self.args.remote + ' / ' + (self.args.session or 'default')) if self.args.remote else ('session: ' + (self.args.session or os.environ.get('HERDR_SESSION') or 'default'))
-        capabilities = ['mobile-v1', 'mobile-v2', 'mobile-v3'] + ([] if self.backend else ['mobile-v4'])
+        capabilities = ['mobile-v1', 'mobile-v2', 'mobile-v3', 'mobile-v4'] + (['mobile-v5'] if self.backend else [])
         self.generation = self.request('register', {'id': self.args.id, 'label': self.args.label,
                                                    'target': ('herdr-core / ' + (self.args.session or os.environ.get('HC_SESSION') or 'default')) if self.backend else target,
                                                    'instance': getattr(self.args, 'instance', None),

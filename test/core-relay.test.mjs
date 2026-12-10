@@ -168,10 +168,12 @@ test('browser hc controls and reconnect preserve drafts without replay', { timeo
   await page.locator('#password').fill('test-browser'); await page.locator('#loginForm button').click();
   await page.locator('#connect').click();
   await until(async () => !(await page.locator('#sendPrompt').isDisabled()));
-  assert.equal(await page.locator('#textLayout').inputValue(), 'lines');
+  assert.equal(await page.locator('#textLayout').inputValue(), 'conversation');
+  assert.equal(await page.locator('#textLayout option[value=conversation]').isDisabled(), false);
+  await page.locator('#textLayout').selectOption('lines');
   assert.equal(await page.locator('#terminalMode').isDisabled(), true);
   assert.equal(await page.locator('#modelButton').isDisabled(), true);
-  assert.equal(await page.locator('#migrateContext').isDisabled(), true);
+  assert.equal(await page.locator('#migrateContext').isDisabled(), false);
   await page.locator('#prompt').fill('only once'); await page.locator('#sendPrompt').click();
   await until(() => state().sends?.length === 1);
   await until(async () => await page.locator('#prompt').inputValue() === '');
@@ -193,4 +195,20 @@ test('browser hc controls and reconnect preserve drafts without replay', { timeo
   await page.locator('#devicePanel summary').click(); await page.locator('#disconnect').click();
   const stoppedAt = connections; await delay(5500);
   assert.equal(connections, stoppedAt, 'manual disconnect must not reconnect');
+});
+
+test('core-v5 context controls route with explicit target and action validation', async t => {
+  const {base,clientHeaders,browserHeaders}=await relay(t);
+  const response=await fetch(base+'/api/client/register',{method:'POST',headers:clientHeaders,body:JSON.stringify({id:'context-test',backend:'herdr-core',terminal:false,capabilities:['mobile-v1','mobile-v4','mobile-v5']})});
+  const {generation}=await response.json();
+  const socket=new WebSocket(base.replace('http:','ws:')+'/terminal?id=context-test&mode=mobile',{headers:browserHeaders});
+  socket.on('error',()=>{});t.after(()=>socket.terminate());await once(socket,'open');
+  socket.send(JSON.stringify({type:'mobile',operation:'contextControl',requestId:'prepare',params:{paneId:'hc_test',action:'prepare',confirmed:true}}));
+  await delay(100);
+  const result=await (await fetch(base+'/api/client/poll?id=context-test&ack=0',{headers:{...clientHeaders,'X-Client-Generation':generation}})).json();
+  const command=result.commands.find(c=>c.operation==='contextControl');
+  assert.equal(command.params.action,'prepare');assert.equal(command.params.paneId,'hc_test');
+  const error=once(socket,'message');
+  socket.send(JSON.stringify({type:'mobile',operation:'contextControl',requestId:'invalid',params:{paneId:'hc_test',action:'arbitrary'}}));
+  assert.match(String((await error)[0]),/Invalid core context control/);
 });

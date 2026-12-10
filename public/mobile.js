@@ -103,8 +103,8 @@ function rpc(operation, params = {}) {
   return new Promise((resolve, reject) => {
     if (ws?.readyState !== WebSocket.OPEN || mode !== 'mobile') return reject(new Error('請先連接 VDI'));
     const requestId = String(++requestSequence);
-    if (['prompt', 'key', 'create', 'close'].includes(operation) && !paneListReady) return reject(new Error('請等待重新取得 pane 清單，再確認操作目標'));
-    const timer = setTimeout(() => { pending.delete(requestId); reject(new Error(['prompt', 'key', 'create', 'close'].includes(operation) ? '未收到確認，請先更新 pane 清單並查看輸出，避免重複操作' : 'VDI 回應逾時')); }, operation === 'prompt' && isCore() ? 90000 : 30000);
+    if (['prompt', 'key', 'create', 'close', 'contextControl'].includes(operation) && !paneListReady) return reject(new Error('請等待重新取得 pane 清單，再確認操作目標'));
+    const timer = setTimeout(() => { pending.delete(requestId); reject(new Error(['prompt', 'key', 'create', 'close', 'contextControl'].includes(operation) ? '未收到確認，請先更新 pane 清單並查看輸出，避免重複操作' : 'VDI 回應逾時')); }, ['prompt', 'contextControl'].includes(operation) && isCore() ? 90000 : 30000);
     pending.set(requestId, { resolve, reject, timer });
     send({ type: 'mobile', requestId, operation, params });
   });
@@ -139,7 +139,7 @@ function updateControls() {
   $('mobileMode').disabled = sending; $('terminalMode').disabled = sending || devices.find(d => d.id === $('clients').value)?.terminal === false;
   $('closePane').disabled = !ready || sending || creating || closing || mode !== 'mobile' || !panes.find(p => p.id === paneId)?.terminalId || (devices.find(d => d.id === $('clients').value)?.mobileVersion || 0) < 3;
   $('modelButton').disabled = isCore() || !ready || sending || mode !== 'mobile' || !['devin', 'codex', 'claude'].includes(panes.find(p => p.id === paneId)?.agent);
-  $('textLayout').querySelector('[value="conversation"]').disabled = isCore();
+  $('textLayout').querySelector('[value="conversation"]').disabled = isCore() && (devices.find(d => d.id === $('clients').value)?.mobileVersion || 0) < 5;
   const agentPane = panes.find(p => p.id === paneId), v4 = (devices.find(d => d.id === $('clients').value)?.mobileVersion || 0) >= 4;
   $('clearContext').disabled = $('migrateContext').disabled = !ready || sending || contextRunning || mode !== 'mobile' || !v4 || !Object.hasOwn(clearCommands, agentPane?.agent || '');
   $('launchAgent').disabled = !ready || sending || creating || mode !== 'mobile' || (devices.find(d => d.id === $('clients').value)?.mobileVersion || 0) < 2;
@@ -334,7 +334,7 @@ function connect() {
   remember('herdr-device', $('clients').value);
   if (device?.terminal === false) setMode('mobile');
   if (!device?.mobile) setMode('terminal');
-  if (isCore() && $('textLayout').value === 'conversation') $('textLayout').value = 'lines';
+  if (isCore() && (device?.mobileVersion || 0) < 5 && $('textLayout').value === 'conversation') $('textLayout').value = 'lines';
   const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/terminal?id=${encodeURIComponent($('clients').value)}&mode=${mode}&controller=${controllerId}`);
   ws = socket; setMode(mode); $('empty').hidden = true; $('controls').hidden = false;
   $('connectionStatus').textContent = '正在連接…'; $('connect').disabled = true; $('disconnect').disabled = false; $('clients').disabled = true;
@@ -615,20 +615,21 @@ async function waitForIdle(target, report) {
     if (!pane || pane.agent !== target.agent) throw new Error('Pane 或 agent 已改變，已停止');
     if (pane.status === 'blocked') throw new Error('Agent 正在等待回覆（可能需要授權），已停止；請查看原始畫面');
     if (pane.status === 'working') { started = true; report(`Agent 正在寫交接檔…（${Math.round((Date.now() - begin) / 1000)} 秒）`); continue; }
-    if (started) return;
+    if (!['idle', 'done'].includes(pane.status)) throw new Error('Agent 狀態無法確認，已停止');
+    if (started || (Number(pane.completionSeq) || 0) > (target.completionSeq || 0)) return;
     if (Date.now() - begin > 30000) throw new Error('未觀測到 agent 開始工作，已停止；請查看原始畫面');
   }
   throw new Error('等待超過 10 分鐘，已停止；交接檔可能尚未完成');
 }
 function openContextDialog(action) {
   const pane = panes.find(p => p.id === paneId); if (!pane || !Object.hasOwn(clearCommands, pane.agent)) return;
-  contextAction = { action, paneId: pane.id, agent: pane.agent, socket: ws };
+  contextAction = { action, paneId: pane.id, agent: pane.agent, socket: ws, core: isCore(), completionSeq: Number(pane.completionSeq) || 0 };
   const command = clearCommands[pane.agent];
   $('contextTitle').textContent = action === 'clear' ? 'Clear context' : 'Migration context';
   $('contextTarget').textContent = `${pane.title} · ${pane.id} · ${pane.agent}`;
   $('contextExplain').textContent = action === 'clear'
     ? `送出 ${command}，清空目前 context。對話內容無法從網頁復原。`
-    : `1. 請 agent 寫入 ${HANDOVER_PATH}　2. 完成後送出 ${command}　3. 請新 context 讀回交接檔並接續。任一步失敗即停止。`;
+    : `1. 請 agent 寫入 ${contextAction.core ? '.herdr/ 下的獨立交接檔' : HANDOVER_PATH}　2. 完成後送出 ${command}　3. 請新 context 讀回交接檔並接續。任一步失敗即停止。`;
   $('contextStatus').textContent = ''; $('confirmContext').disabled = false; $('cancelContext').disabled = false;
   $('contextDialog').showModal();
 }
@@ -636,6 +637,32 @@ $('clearContext').onclick = () => openContextDialog('clear');
 $('migrateContext').onclick = () => openContextDialog('migrate');
 $('cancelContext').onclick = () => { if (!contextRunning) { contextAction = null; $('contextDialog').close(); } };
 $('contextDialog').oncancel = event => { if (contextRunning) event.preventDefault(); else contextAction = null; };
+async function runCoreContext(target, report) {
+  const control = (action, ticket) => {
+    contextGuard(target);
+    return rpc('contextControl', { paneId: target.paneId, action, confirmed: true, ...(ticket ? {ticket} : {}) });
+  };
+  if (target.action === 'clear') {
+    await control('clear'); report('已送出清空命令；請更新對話映射。'); return;
+  }
+  report('請 agent 寫入獨立交接檔…');
+  const prepared = await control('prepare');
+  await waitForIdle(target, report);
+  report('驗證交接檔並清空 context…');
+  await control('clear', prepared.ticket);
+  await pause(3000);
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    const result = await control('ready', prepared.ticket);
+    if (result.ready) {
+      await control('resume', prepared.ticket);
+      report(`已送出交接檔讀回要求：${prepared.path}；新對話請更新映射。`);
+      return;
+    }
+    await pause(1000);
+  }
+  throw new Error('清空後尚未確認空白輸入區，停止讀回；交接檔保留在 ' + prepared.path);
+}
 $('contextForm').onsubmit = async event => {
   event.preventDefault(); const target = contextAction;
   if (contextRunning || !target) return;
@@ -647,6 +674,11 @@ $('contextForm').onsubmit = async event => {
     if (!pane || pane.agent !== target.agent) throw new Error('Pane 或 agent 已改變，請重新開啟');
     if (['working', 'blocked'].includes(pane.status)) throw new Error('Agent 正在工作或等待回覆，請等它待命後再試');
     const command = clearCommands[target.agent];
+    if (target.core) {
+      await runCoreContext(target, report);
+      delete contextUsage[target.paneId]; renderContextLine(); renderPanes();
+      contextAction = null; $('contextDialog').close(); readPane(); return;
+    }
     if (target.action === 'migrate') {
       report('請 agent 寫入交接檔…');
       await rpc('prompt', { paneId: target.paneId, text: handoverPrompt });

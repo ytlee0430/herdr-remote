@@ -76,7 +76,8 @@ TUI 與 core 可以各用一個 bridge 同時連線，但必須使用不同的 `
 傳送、建立或關閉後若沒有收到確認，仍可能已執行；請先查看清單與輸出，不要直接重試。
 這是避免自動重送的設計，不是跨程序故障的 exactly-once 保證。
 
-目前 core 模式不提供完整 xterm attach、結構化對話、context 用量、Model／Clear／Migration，
+Core mobile-v5 支援映射式結構化對話、context 用量、Clear／Migration（見 CONVERSATION.md）。
+目前 core 模式不提供完整 xterm attach、Model，
 也不提供 TUI 的 workspace／worktree 對應；相關控制會停用。`--remote`／`--machine`
 仍只適用 TUI backend。要操作另一台主機，請在那台主機執行另一個 outbound bridge。
 core 沒有 terminal 時先在該主機執行 `hc run --bg`；網頁建立操作需選擇既有來源 terminal。
